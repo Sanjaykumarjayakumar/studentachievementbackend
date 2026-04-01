@@ -7,7 +7,6 @@ const studentSchema = new mongoose.Schema(
     rollNo: { type: String, required: true, unique: true, trim: true },
     password: { type: String, required: true },
     firebaseUid: { type: String, default: '' },
-    photoURL: { type: String, default: '' },
     blocked: { type: Boolean, default: false },
     department: { type: String, default: 'Computer Science' },
     semester: { type: String, default: '1' },

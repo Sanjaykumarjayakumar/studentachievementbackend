@@ -9,7 +9,6 @@ const staffSchema = new mongoose.Schema(
     blocked: { type: Boolean, default: false },
     department: { type: String, default: 'Administration' },
     firebaseUid: { type: String, default: '' },
-    photoURL: { type: String, default: '' },
     mappedStudentIds: { type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Student' }], default: [] }
   },
   { timestamps: true, collection: 'staff' }

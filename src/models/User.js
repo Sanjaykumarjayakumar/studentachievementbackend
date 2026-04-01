@@ -8,7 +8,6 @@ const userSchema = new mongoose.Schema(
     password: { type: String, required: true },
     firebaseUid: { type: String, default: '' },
     authProvider: { type: String, enum: ['local', 'google'], default: 'local' },
-    photoURL: { type: String, default: '' },
     role: { type: String, enum: ['student', 'staff', 'admin', 'teacher'], default: 'student' },
     department: { type: String, default: 'Computer Science' },
     year: { type: String, default: '3rd Year' },

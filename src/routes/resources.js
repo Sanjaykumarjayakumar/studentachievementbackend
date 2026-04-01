@@ -20,12 +20,20 @@ const isValidStatus = (status) => ['pending', 'verified', 'rejected'].includes(s
 for (const [path, Model] of Object.entries(resources)) {
   router.get(`/${path}`, async (req, res) => {
     try {
-      const { studentId, mappedStaffId } = req.query;
+      const { studentId, mappedStaffId, page = 1, limit = 10 } = req.query;
       const query = {};
       if (studentId) query.studentId = studentId;
       if (mappedStaffId) query.mappedStaffId = mappedStaffId;
-      const items = await Model.find(query).sort({ createdAt: -1 }).lean();
-      res.json(items.map((item) => ({ ...item, id: item._id.toString() })));
+      const pageNum = parseInt(page, 10);
+      const limitNum = parseInt(limit, 10);
+      const skip = (pageNum - 1) * limitNum;
+      const total = await Model.countDocuments(query);
+      const items = await Model.find(query).sort({ createdAt: -1 }).skip(skip).limit(limitNum).lean();
+      res.json({
+        items: items.map((item) => ({ ...item, id: item._id.toString() })),
+        totalPages: Math.ceil(total / limitNum),
+        total
+      });
     } catch (error) {
       res.status(500).json({ message: `Unable to fetch ${path}`, error: error.message });
     }
@@ -61,6 +69,22 @@ for (const [path, Model] of Object.entries(resources)) {
       const mappedStaff = await Staff.findById(student.mappedStaffId).lean();
       if (!mappedStaff) {
         return res.status(400).json({ message: 'Mapped staff not found. Please remap in profile.' });
+      }
+
+      if (path === 'projects') {
+        const projectUrl = String(req.body.projectUrl || '').trim();
+        const githubUrl = String(req.body.githubUrl || '').trim();
+        if (!projectUrl || !githubUrl) {
+          return res.status(400).json({ message: 'Project URL and GitHub URL are required' });
+        }
+      }
+
+      if (path === 'internships') {
+        const startDate = String(req.body.startDate || '').trim();
+        const endDate = String(req.body.endDate || '').trim();
+        if (startDate && endDate && new Date(endDate) <= new Date(startDate)) {
+          return res.status(400).json({ message: 'End date must be after the start date' });
+        }
       }
 
       if (incomingRollNo && student.rollNo !== incomingRollNo) {

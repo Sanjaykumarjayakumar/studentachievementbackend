@@ -2,6 +2,7 @@ import express from 'express';
 import Student from '../models/Student.js';
 import Staff from '../models/Staff.js';
 import Admin from '../models/Admin.js';
+import { hashPassword } from '../utils/password.js';
 
 const router = express.Router();
 
@@ -11,19 +12,32 @@ const ROLE_CONFIG = {
   admin: { model: Admin, idField: 'adminId' }
 };
 
+const passwordMeetsPolicy = (value, role) => {
+  const candidate = String(value || '');
+  if (role === 'admin') {
+    return /^(?=.*[^A-Za-z0-9]).{8,}$/.test(candidate);
+  }
+  return /^(?=.*[A-Z])(?=.*[^A-Za-z0-9]).{8,}$/.test(candidate);
+};
+
+const passwordPolicyMessage = (role) =>
+  role === 'admin'
+    ? 'Password must be at least 8 characters and include 1 special character'
+    : 'Password must be at least 8 characters, include 1 uppercase letter and 1 special character';
+
 const mapUser = (doc, role) => ({
   id: doc._id.toString(),
   role,
   name: doc.name,
-  email: doc.email,
+  email: role === 'admin' ? '' : doc.email || '',
   blocked: Boolean(doc.blocked),
-  department: doc.department || '',
-  semester: doc.semester || '',
-  year: doc.year || '',
+  department: role === 'admin' ? '' : doc.department || '',
+  semester: role === 'student' ? doc.semester || '' : '',
+  year: role === 'student' ? doc.year || '' : '',
   rollNo: role === 'student' ? doc.rollNo : '',
   staffId: role === 'staff' ? doc.staffId : '',
   adminId: role === 'admin' ? doc.adminId : '',
-  photoURL: doc.photoURL || '',
+  firebaseUid: doc.firebaseUid || '',
   mappedStudents:
     role === 'staff' && Array.isArray(doc.mappedStudentIds)
       ? doc.mappedStudentIds
@@ -57,7 +71,9 @@ const getPagedRoleUsers = async ({ role, search = '', page = 1, limit = 10 }) =>
     ? {
         $or: [
           { name: { $regex: search, $options: 'i' } },
-          { email: { $regex: search, $options: 'i' } }
+          ...(role === 'admin'
+            ? [{ adminId: { $regex: search, $options: 'i' } }]
+            : [{ email: { $regex: search, $options: 'i' } }])
         ]
       }
     : {};
@@ -237,26 +253,40 @@ router.patch('/student/:id/mapped-staff', async (req, res) => {
 router.post('/', async (req, res) => {
   try {
     const { role, name, email, password, rollNo, staffId, adminId, department, semester, year } = req.body;
-    const normalizedEmail = String(email || '').trim().toLowerCase();
     if (!role || !ROLE_CONFIG[role]) {
       return res.status(400).json({ message: 'Invalid role value' });
     }
-    if (!name || !normalizedEmail) {
+    if (!name) {
       return res.status(400).json({ message: 'Missing required fields' });
     }
 
-    const identifierValue = String(role === 'student' ? rollNo : role === 'staff' ? staffId : adminId || '').trim();
+    const identifierValue = String(
+      role === 'student'
+        ? rollNo
+        : role === 'staff'
+        ? staffId
+        : adminId || ''
+    )
+      .trim()
+      .toLowerCase();
     if (!identifierValue) {
       return res.status(400).json({
         message: `${ROLE_CONFIG[role].idField} is required`
       });
     }
 
-    const emailExists = await Promise.all([
-      Student.findOne({ email: normalizedEmail }),
-      Staff.findOne({ email: normalizedEmail }),
-      Admin.findOne({ email: normalizedEmail })
-    ]);
+    const normalizedEmail = role === 'admin' ? '' : String(email || '').trim().toLowerCase();
+    if (role !== 'admin' && !normalizedEmail) {
+      return res.status(400).json({ message: 'Email is required' });
+    }
+
+    const emailExists = role === 'admin'
+      ? []
+      : await Promise.all([
+          Student.findOne({ email: normalizedEmail }),
+          Staff.findOne({ email: normalizedEmail }),
+          Admin.findOne({ email: normalizedEmail })
+        ]);
     if (emailExists.some(Boolean)) {
       return res.status(409).json({ message: 'Email already exists' });
     }
@@ -273,17 +303,17 @@ router.post('/', async (req, res) => {
     if (role === 'staff' && !department) {
       return res.status(400).json({ message: 'Staff requires department' });
     }
-    if (role === 'admin' && !password) {
-      return res.status(400).json({ message: 'Admin password is required' });
+    if (!password) {
+      return res.status(400).json({ message: `${role === 'admin' ? 'Admin' : role === 'staff' ? 'Staff' : 'Student'} password is required` });
     }
-
+    if (!passwordMeetsPolicy(password, role)) {
+      return res.status(400).json({
+        message: passwordPolicyMessage(role)
+      });
+    }
     const resolvedPassword =
-      role === 'admin'
+      role === 'admin' || role === 'student' || role === 'staff'
         ? password
-        : role === 'student'
-        ? rollNo
-        : role === 'staff'
-        ? staffId
         : '';
 
     if (!resolvedPassword) {
@@ -292,11 +322,11 @@ router.post('/', async (req, res) => {
 
     const created = await model.create({
       name,
-      email: normalizedEmail,
-      password: resolvedPassword,
+      ...(role === 'admin' ? {} : { email: normalizedEmail }),
+      password: hashPassword(resolvedPassword),
       [idField]: identifierValue,
       blocked: false,
-      department: department || (role === 'student' ? 'Computer Science' : 'Administration'),
+      ...(role === 'admin' ? {} : { department: department || (role === 'student' ? 'Computer Science' : 'Administration') }),
       semester: role === 'student' ? semester : undefined,
       year: role === 'student' ? year : undefined
     });
@@ -310,8 +340,13 @@ router.post('/', async (req, res) => {
 router.patch('/:role/:id/profile', async (req, res) => {
   try {
     const { role, id } = req.params;
-    const { name, password, photoURL } = req.body;
-    const hasPhotoURL = Object.prototype.hasOwnProperty.call(req.body, 'photoURL');
+    const { name, password, email, rollNo, staffId, department, semester, year } = req.body;
+    const hasEmail = Object.prototype.hasOwnProperty.call(req.body, 'email');
+    const hasRollNo = Object.prototype.hasOwnProperty.call(req.body, 'rollNo');
+    const hasStaffId = Object.prototype.hasOwnProperty.call(req.body, 'staffId');
+    const hasDepartment = Object.prototype.hasOwnProperty.call(req.body, 'department');
+    const hasSemester = Object.prototype.hasOwnProperty.call(req.body, 'semester');
+    const hasYear = Object.prototype.hasOwnProperty.call(req.body, 'year');
     if (!ROLE_CONFIG[role]) {
       return res.status(400).json({ message: 'Invalid role value' });
     }
@@ -324,25 +359,117 @@ router.patch('/:role/:id/profile', async (req, res) => {
 
     const nextName = String(name || '').trim();
     const nextPassword = String(password || '').trim();
-    const nextPhotoURL = String(photoURL || '').trim();
+    const nextEmail = String(email || '').trim().toLowerCase();
+    const nextRollNo = String(rollNo || '').trim().toLowerCase();
+    const nextStaffId = String(staffId || '').trim().toLowerCase();
+    const nextDepartment = String(department || '').trim();
+    const nextSemester = String(semester || '').trim();
+    const nextYear = String(year || '').trim();
+    const allowNameUpdate = Boolean(req.body.allowNameUpdate);
 
-    if (!nextName && !nextPassword && !hasPhotoURL) {
+    if (role === 'student' && nextName && !allowNameUpdate) {
+      return res.status(403).json({ message: 'Students cannot edit their name' });
+    }
+
+    if (
+      !nextName &&
+      !nextPassword &&
+      !hasEmail &&
+      !hasRollNo &&
+      !hasStaffId &&
+      !hasDepartment &&
+      !hasSemester &&
+      !hasYear
+    ) {
       return res.status(400).json({ message: 'No profile updates provided' });
+    }
+
+    if (hasEmail) {
+      if (role === 'admin') {
+        return res.status(400).json({ message: 'Admins do not have email' });
+      }
+      if (!nextEmail) {
+        return res.status(400).json({ message: 'Email is required' });
+      }
+      const [studentMatch, staffMatch, adminMatch] = await Promise.all([
+        Student.findOne({ email: nextEmail }).lean(),
+        Staff.findOne({ email: nextEmail }).lean(),
+        Admin.findOne({ email: nextEmail }).lean()
+      ]);
+      const conflict = [studentMatch, staffMatch, adminMatch].find(
+        (match) => match && match._id.toString() !== id
+      );
+      if (conflict) {
+        return res.status(409).json({ message: 'Email already exists' });
+      }
+      doc.email = nextEmail;
+    }
+
+    if (role === 'admin' && hasDepartment) {
+      return res.status(400).json({ message: 'Admins do not have department' });
+    }
+
+    if (role === 'student' && hasRollNo) {
+      if (!nextRollNo) {
+        return res.status(400).json({ message: 'rollNo is required' });
+      }
+      const existing = await Student.findOne({ rollNo: nextRollNo }).lean();
+      if (existing && existing._id.toString() !== id) {
+        return res.status(409).json({ message: 'rollNo already exists' });
+      }
+      doc.rollNo = nextRollNo;
+    }
+
+    if (role === 'staff' && hasStaffId) {
+      if (!nextStaffId) {
+        return res.status(400).json({ message: 'staffId is required' });
+      }
+      const existing = await Staff.findOne({ staffId: nextStaffId }).lean();
+      if (existing && existing._id.toString() !== id) {
+        return res.status(409).json({ message: 'staffId already exists' });
+      }
+      doc.staffId = nextStaffId;
+    }
+
+    if (role === 'student' && hasDepartment) {
+      if (!nextDepartment) {
+        return res.status(400).json({ message: 'department is required' });
+      }
+      doc.department = nextDepartment;
+    }
+
+    if (role === 'staff' && hasDepartment) {
+      if (!nextDepartment) {
+        return res.status(400).json({ message: 'department is required' });
+      }
+      doc.department = nextDepartment;
+    }
+
+    if (role === 'student' && hasSemester) {
+      if (!nextSemester) {
+        return res.status(400).json({ message: 'semester is required' });
+      }
+      doc.semester = nextSemester;
+    }
+
+    if (role === 'student' && hasYear) {
+      if (!nextYear) {
+        return res.status(400).json({ message: 'year is required' });
+      }
+      doc.year = nextYear;
     }
 
     if (nextName) {
       doc.name = nextName;
     }
     if (nextPassword) {
-      if (nextPassword.length < 4) {
-        return res.status(400).json({ message: 'Password must be at least 4 characters' });
+      if (!passwordMeetsPolicy(nextPassword, role)) {
+        return res.status(400).json({
+          message: passwordPolicyMessage(role)
+        });
       }
-      doc.password = nextPassword;
+      doc.password = hashPassword(nextPassword);
     }
-    if (hasPhotoURL) {
-      doc.photoURL = nextPhotoURL;
-    }
-
     await doc.save();
     return res.json({ user: mapUser(doc, role) });
   } catch (error) {
@@ -362,9 +489,6 @@ router.patch('/:role/:id/block', async (req, res) => {
     if (!doc) {
       return res.status(404).json({ message: 'User not found' });
     }
-    if (role === 'admin' && doc.adminId === 'admin') {
-      return res.status(400).json({ message: 'Default admin cannot be blocked' });
-    }
     doc.blocked = Boolean(blocked);
     await doc.save();
     return res.json({ user: mapUser(doc, role) });
@@ -383,9 +507,6 @@ router.delete('/:role/:id', async (req, res) => {
     const doc = await model.findById(id);
     if (!doc) {
       return res.status(404).json({ message: 'User not found' });
-    }
-    if (role === 'admin' && doc.adminId === 'admin') {
-      return res.status(400).json({ message: 'Default admin cannot be deleted' });
     }
 
     if (role === 'student') {
